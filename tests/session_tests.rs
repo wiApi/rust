@@ -53,7 +53,8 @@ async fn send_text_correct_request() {
 }
 
 #[tokio::test]
-async fn send_text_with_quoted() {
+#[allow(deprecated)]
+async fn send_text_with_deprecated_quoted_is_sent_as_reply_to() {
     let server = MockServer::start().await;
 
     Mock::given(method("POST"))
@@ -61,7 +62,7 @@ async fn send_text_with_quoted() {
         .and(body_json(json!({
             "to": "55",
             "text": "reply",
-            "quoted": "quoted-msg-id"
+            "replyTo": "quoted-msg-id"
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(msg_response()))
         .expect(1)
@@ -145,6 +146,7 @@ async fn send_text_404_returns_wi_error_with_code() {
             status,
             message,
             code,
+            ..
         } => {
             assert_eq!(status, 404);
             assert_eq!(message, "Session not found");
@@ -216,6 +218,7 @@ async fn send_audio_ptt_flag() {
             to: "55".into(),
             url: "https://cdn/a.ogg".into(),
             ptt: Some(true),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -242,6 +245,7 @@ async fn send_audio_without_ptt_omits_field() {
             to: "55".into(),
             url: "https://cdn/b.ogg".into(),
             ptt: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -350,8 +354,8 @@ async fn send_contact_fields() {
         .and(path("/sessions/s/messages/send-contact"))
         .and(body_json(json!({
             "to": "55",
-            "contact_name": "Alice",
-            "contact_number": "5511888888888"
+            "contactName": "Alice",
+            "contactNumber": "5511888888888"
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(msg_response()))
         .expect(1)
@@ -390,6 +394,7 @@ async fn send_sticker_correct_path() {
         .send_sticker(SendStickerParams {
             to: "55".into(),
             url: "https://cdn/s.webp".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -444,7 +449,7 @@ async fn react_correct_path_and_body() {
         .and(header("x-api-key", "test-api-key"))
         .and(body_json(json!({
             "to": "55",
-            "message_id": "msg-xyz",
+            "messageId": "msg-xyz",
             "emoji": "👍"
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
@@ -474,7 +479,7 @@ async fn mark_read_correct_path_and_body() {
     Mock::given(method("POST"))
         .and(path("/sessions/s/chat/markread"))
         .and(header("x-api-key", "test-api-key"))
-        .and(body_json(json!({"chat_id": "chat-abc"})))
+        .and(body_json(json!({"chatId": "chat-abc"})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
         .expect(1)
         .mount(&server)
@@ -502,7 +507,7 @@ async fn presence_correct_path_and_body() {
         .and(path("/sessions/s/chat/presence"))
         .and(header("x-api-key", "test-api-key"))
         .and(body_json(json!({
-            "chat_id": "chat-abc",
+            "chatId": "chat-abc",
             "presence": "composing"
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
@@ -656,10 +661,7 @@ async fn pair_phone_sends_phone_in_body() {
     // Request was sent correctly (verified by wiremock expect(1))
     server.verify().await;
 
-    // PairPhoneResult.pair_code has no #[serde(rename)], so it reads key "pair_code".
-    // The server sends "pairCode" which doesn't match — pair_code is None.
-    // This documents the current SDK behavior; fix: add #[serde(rename = "pairCode")].
-    assert!(result.pair_code.is_none());
+    assert_eq!(result.pair_code.as_deref(), Some("ABCD1234"));
 }
 
 // ─── session URL construction ─────────────────────────────────────────────────

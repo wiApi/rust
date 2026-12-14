@@ -2,14 +2,14 @@ use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::{error::WiError, types::Event};
+use crate::{error::WiError, time::unix_now, types::Event};
 
 type HmacSha256 = Hmac<Sha256>;
 
 const SIGNATURE_HEADER: &str = "x-wi-signature";
 const SIGNATURE_V2_HEADER: &str = "x-wi-signature-v2";
 
-/// Default max age of the signed timestamp (`x-wi-timestamp`), in seconds: 5 minutes.
+/// Default max age of the signed timestamp (`t` of `x-wi-signature-v2`), in seconds: 5 minutes.
 pub const DEFAULT_TOLERANCE_SECONDS: u64 = 300;
 
 /// Options for [`verify_webhook`].
@@ -17,6 +17,11 @@ pub const DEFAULT_TOLERANCE_SECONDS: u64 = 300;
 pub struct VerifyOptions {
     /// Max distance between the signed timestamp and now, in seconds.
     pub tolerance_seconds: u64,
+    /// Accept a delivery that carries only the legacy `x-wi-signature` (no
+    /// timestamp, so a captured delivery can be replayed forever). Default
+    /// `false`: every current delivery carries `x-wi-signature-v2`, and
+    /// accepting the legacy header alone would let anyone strip v2 and replay.
+    pub allow_legacy_signature: bool,
     /// Current unix time in seconds; `None` reads the system clock. For tests.
     pub now: Option<i64>,
 }
@@ -25,6 +30,7 @@ impl Default for VerifyOptions {
     fn default() -> Self {
         Self {
             tolerance_seconds: DEFAULT_TOLERANCE_SECONDS,
+            allow_legacy_signature: false,
             now: None,
         }
     }
@@ -45,21 +51,29 @@ fn header_value<'a, K: AsRef<str>, V: AsRef<str>>(
 /// Checks `x-wi-signature-v2: t=<unix seconds>,v1=<hex>`, the HMAC-SHA256 of
 /// `"<t>.<body>"`, and rejects it when `t` is further than
 /// `options.tolerance_seconds` from now: a captured request cannot be replayed
-/// later, and a tampered timestamp fails the signature. A delivery with no v2
-/// header (older servers) falls back to the legacy `x-wi-signature` body
-/// signature, which has no replay protection. A malformed v2 header is
-/// rejected, never downgraded.
+/// later, and a tampered timestamp fails the signature. A malformed v2 header
+/// is rejected, never downgraded to the legacy signature.
 ///
-/// `headers` is any list of `(name, value)` pairs; names match case-insensitively.
+/// A delivery without the v2 header is rejected, unless
+/// `options.allow_legacy_signature` is set: then the legacy `x-wi-signature`
+/// body signature is checked, which has no replay protection.
+///
+/// `body` must be the exact bytes received; never re-serialize parsed JSON.
+/// An empty `secret` never verifies. `headers` is any list of `(name, value)`
+/// pairs; names match case-insensitively. The comparison is constant time.
 pub fn verify_webhook<K: AsRef<str>, V: AsRef<str>>(
     body: &[u8],
     headers: &[(K, V)],
     secret: &[u8],
     options: VerifyOptions,
 ) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
     let Some(v2) = header_value(headers, SIGNATURE_V2_HEADER) else {
-        return header_value(headers, SIGNATURE_HEADER)
-            .is_some_and(|legacy| verify_signature(body, legacy, secret));
+        return options.allow_legacy_signature
+            && header_value(headers, SIGNATURE_HEADER)
+                .is_some_and(|legacy| verify_signature(body, legacy, secret));
     };
 
     let (mut t, mut v1) = (None, None);
@@ -80,12 +94,7 @@ pub fn verify_webhook<K: AsRef<str>, V: AsRef<str>>(
         return false;
     };
 
-    let now = options.now.unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
-    });
+    let now = options.now.unwrap_or_else(unix_now);
     if now.abs_diff(t_val) > options.tolerance_seconds {
         return false;
     }
@@ -98,7 +107,8 @@ pub fn verify_webhook<K: AsRef<str>, V: AsRef<str>>(
 }
 
 /// Verify the legacy body-only HMAC-SHA256 signature on a webhook payload
-/// (no replay protection). Prefer [`verify_webhook`].
+/// (no replay protection). Prefer [`verify_webhook`]. An empty `secret` never
+/// verifies.
 ///
 /// The server sends `x-wi-signature: sha256=<hex>`. Pass the raw body bytes,
 /// the header value, and your webhook secret.
@@ -106,6 +116,9 @@ pub fn verify_webhook<K: AsRef<str>, V: AsRef<str>>(
 /// Returns `false` (not an error) when the signature does not match — treat
 /// that as an HTTP 401.
 pub fn verify_signature(body: &[u8], signature: &str, secret: &[u8]) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
     let hex_part = match signature.strip_prefix("sha256=") {
         Some(h) => h,
         None => return false,
@@ -133,9 +146,13 @@ pub struct WebhookPayload {
 }
 
 impl WebhookPayload {
-    /// Verify the signature and parse the event from raw bytes and a header value.
+    /// Verify the legacy `x-wi-signature` and parse the event from raw bytes
+    /// and a header value.
     ///
     /// Returns `None` when the signature is invalid (caller should respond 401).
+    #[deprecated(
+        note = "the legacy signature has no replay protection: use `from_headers` (x-wi-signature-v2)"
+    )]
     pub fn from_parts(
         body: Bytes,
         signature: &str,
@@ -148,6 +165,7 @@ impl WebhookPayload {
     }
 
     /// Verify with replay protection ([`verify_webhook`]) and parse the event.
+    /// `body` must be the exact bytes received.
     ///
     /// Returns `None` when verification fails (caller should respond 401).
     pub fn from_headers<K: AsRef<str>, V: AsRef<str>>(

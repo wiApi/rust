@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use wi_api::types::{EventData, SessionConnectionStatus};
 use wi_api::webhook::{parse_event, verify_signature, WebhookPayload};
 
 const SECRET: &[u8] = b"test-webhook-secret-32-chars!!!";
@@ -84,6 +85,7 @@ fn parse_event_missing_fields() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn webhook_payload_from_parts_valid() {
     let body = Bytes::from_static(PAYLOAD.as_bytes());
     let sig = make_sig(&body, SECRET);
@@ -97,6 +99,7 @@ fn webhook_payload_from_parts_valid() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn webhook_payload_from_parts_raw_preserved() {
     let body = Bytes::from_static(PAYLOAD.as_bytes());
     let sig = make_sig(&body, SECRET);
@@ -107,6 +110,7 @@ fn webhook_payload_from_parts_raw_preserved() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn webhook_payload_from_parts_invalid_sig() {
     let body = Bytes::from_static(PAYLOAD.as_bytes());
     // None means invalid signature — caller should respond 401
@@ -115,6 +119,7 @@ fn webhook_payload_from_parts_invalid_sig() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn webhook_payload_from_parts_invalid_json() {
     let body = Bytes::from_static(b"sha256=valid-prefix-but-bad-json");
     let sig = make_sig(&body, SECRET);
@@ -182,6 +187,7 @@ fn verify_webhook_rejects_replay_outside_tolerance() {
     ));
     let strict = VerifyOptions {
         tolerance_seconds: 30,
+        allow_legacy_signature: false,
         now: Some(NOW + 60),
     };
     assert!(!verify_webhook(
@@ -192,6 +198,7 @@ fn verify_webhook_rejects_replay_outside_tolerance() {
     ));
     let lenient = VerifyOptions {
         tolerance_seconds: 120,
+        allow_legacy_signature: false,
         now: Some(NOW + 60),
     };
     assert!(verify_webhook(
@@ -250,13 +257,25 @@ fn verify_webhook_malformed_v2_never_falls_back_to_legacy() {
 }
 
 #[test]
-fn verify_webhook_falls_back_to_legacy_without_v2_header() {
+fn verify_webhook_legacy_only_needs_the_option() {
     let legacy = make_sig(PAYLOAD.as_bytes(), SECRET);
-    assert!(verify_webhook(
+    let headers = [("x-wi-signature", legacy.as_str())];
+    assert!(!verify_webhook(
         PAYLOAD.as_bytes(),
-        &[("x-wi-signature", legacy.as_str())],
+        &headers,
         SECRET,
         VerifyOptions::default()
+    ));
+    let allow = VerifyOptions {
+        allow_legacy_signature: true,
+        ..VerifyOptions::default()
+    };
+    assert!(verify_webhook(PAYLOAD.as_bytes(), &headers, SECRET, allow));
+    assert!(!verify_webhook(
+        PAYLOAD.as_bytes(),
+        &headers,
+        b"wrong",
+        allow
     ));
     let none: [(&str, &str); 0] = [];
     assert!(!verify_webhook(
@@ -370,6 +389,7 @@ fn disconnected_body(data: &str) -> String {
 }
 
 #[test]
+#[allow(clippy::type_complexity)]
 fn disconnected_payloads_decode_with_will_reconnect() {
     let cases: [(
         &str,
@@ -560,4 +580,221 @@ fn pairing_failure_reason_known_set_is_closed() {
     );
     assert!(all.iter().all(|r| r.is_known()));
     assert!(!PairingFailureReason::Unknown("brand_new".into()).is_known());
+}
+
+// ─── Hardening and typed payloads (API 1.42) ──────────────────────────────────
+
+#[test]
+fn empty_secret_never_verifies() {
+    let v2 = make_sig_v2(PAYLOAD.as_bytes(), b"", NOW);
+    assert!(!verify_webhook(
+        PAYLOAD.as_bytes(),
+        &[("x-wi-signature-v2", v2.as_str())],
+        b"",
+        at(NOW)
+    ));
+    let legacy = make_sig(PAYLOAD.as_bytes(), b"");
+    let allow = VerifyOptions {
+        allow_legacy_signature: true,
+        ..VerifyOptions::default()
+    };
+    assert!(!verify_webhook(
+        PAYLOAD.as_bytes(),
+        &[("x-wi-signature", legacy.as_str())],
+        b"",
+        allow
+    ));
+    assert!(!verify_signature(PAYLOAD.as_bytes(), &legacy, b""));
+}
+
+#[test]
+fn a_valid_legacy_header_does_not_rescue_a_bad_v2_even_when_legacy_is_allowed() {
+    let legacy = make_sig(PAYLOAD.as_bytes(), SECRET);
+    let allow = VerifyOptions {
+        allow_legacy_signature: true,
+        now: Some(NOW),
+        ..VerifyOptions::default()
+    };
+    // Stale v2 + valid legacy: rejected.
+    let stale = make_sig_v2(PAYLOAD.as_bytes(), SECRET, NOW - 3600);
+    let headers = [
+        ("X-WI-Signature-V2", stale.as_str()),
+        ("X-WI-Signature", legacy.as_str()),
+    ];
+    assert!(!verify_webhook(PAYLOAD.as_bytes(), &headers, SECRET, allow));
+    // Fresh v2 over another body: rejected.
+    let fresh = make_sig_v2(b"other", SECRET, NOW);
+    let headers = [
+        ("x-wi-signature-v2", fresh.as_str()),
+        ("x-wi-signature", legacy.as_str()),
+    ];
+    assert!(!verify_webhook(PAYLOAD.as_bytes(), &headers, SECRET, allow));
+}
+
+fn event(event: &str, data: &str) -> wi_api::types::Event {
+    parse_event(
+        format!(
+            r#"{{"event":"{event}","session_id":"s1","session":{{"id":"s1","name":"Vendas","phone":null}},"session_metadata":{{"team":"a"}},"data":{data},"timestamp":"2026-12-13T10:00:00Z"}}"#
+        )
+        .as_bytes(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn envelope_carries_session_and_metadata() {
+    let e = event("connecting", r#"{"at":"2026-12-13T10:00:00Z"}"#);
+    let s = e.session.as_ref().unwrap();
+    assert_eq!(
+        (s.id.as_str(), s.name.as_str(), s.phone.as_deref()),
+        ("s1", "Vendas", None)
+    );
+    assert_eq!(e.session_metadata["team"], "a");
+    assert!(matches!(e.typed().unwrap(), EventData::Connecting(c) if c.at.is_some()));
+}
+
+#[test]
+fn message_payload_uses_sender_and_keeps_unknown_fields() {
+    let e = event(
+        "message",
+        r#"{"id":"m1","chat":"55@s.whatsapp.net","chatId":"55@s.whatsapp.net","remoteJid":"55@s.whatsapp.net",
+            "sender":"","pushName":"Ana","fromMe":true,"senderDevice":0,"isGroup":false,"type":"audio",
+            "ptt":true,"transcript":"oi","transcriptLanguage":"pt","timestamp":1800000000,
+            "replyTo":"q1","replyToParticipant":"9@lid","mentions":["1@lid"],
+            "button":{"id":"b1","text":"Yes"},"list":{"rowId":"r1","title":"Row"},
+            "quoted":{"id":"q1","participant":"9@lid"},"brandNewField":{"x":1}}"#,
+    );
+    let EventData::Message(m) = e.typed().unwrap() else {
+        panic!("not a message")
+    };
+    assert_eq!(m.sender, "");
+    #[allow(deprecated)]
+    {
+        assert!(m.from.is_none());
+    }
+    assert_eq!(m.msg_type, "audio");
+    assert_eq!(m.ptt, Some(true));
+    assert_eq!(m.transcript.as_deref(), Some("oi"));
+    assert_eq!(m.sender_device, Some(0));
+    assert_eq!(m.reply_to.as_deref(), Some("q1"));
+    assert_eq!(m.button.unwrap().id, "b1");
+    assert_eq!(m.list.unwrap().row_id, "r1");
+    assert_eq!(m.quoted.unwrap().participant.as_deref(), Some("9@lid"));
+    assert_eq!(m.extra["brandNewField"]["x"], 1);
+
+    let sent = event(
+        "message.sent",
+        r#"{"id":"m2","chat":"c","sender":"me","fromMe":true,"type":"text","timestamp":1}"#,
+    );
+    assert!(matches!(sent.typed().unwrap(), EventData::MessageSent(m) if m.id == "m2"));
+}
+
+#[test]
+fn qr_connected_poll_and_account_payloads_match_the_wire() {
+    let session = r#"{"status":"connected","previousStatus":"connecting","statusAt":null,"statusVersion":9,"account":{"type":"business","platform":null}}"#;
+
+    let qr = event(
+        "qr",
+        &format!(
+            r#"{{"code":"2@abc","qrImage":"data:image/png;base64,AA","at":"t","session":{session}}}"#
+        ),
+    );
+    let EventData::Qr(qr) = qr.typed().unwrap() else {
+        panic!()
+    };
+    assert_eq!(qr.code, "2@abc");
+    let state = qr.session.unwrap();
+    assert_eq!(state.status, SessionConnectionStatus::Connected);
+    assert_eq!(state.previous_status, SessionConnectionStatus::Connecting);
+    assert_eq!(state.status_at, None);
+    assert_eq!(state.status_version, 9);
+    assert_eq!(state.account.platform, None);
+
+    let connected = event(
+        "connected",
+        &format!(
+            r#"{{"phone":"5511","pushName":"Ana","platform":"smba","accountType":"business","phoneChanged":true,"previousPhone":null,"session":{session}}}"#
+        ),
+    );
+    let EventData::Connected(c) = connected.typed().unwrap() else {
+        panic!()
+    };
+    assert_eq!(c.push_name.as_deref(), Some("Ana"));
+    assert_eq!(c.account_type.as_deref(), Some("business"));
+    assert_eq!(c.phone_changed, Some(true));
+
+    let disc = event(
+        "disconnected",
+        &format!(r#"{{"reason":"transient","willReconnect":true,"at":"t","session":{session}}}"#),
+    );
+    let EventData::Disconnected(d) = disc.typed().unwrap() else {
+        panic!()
+    };
+    assert!(d.will_reconnect && d.session.is_some() && d.at.is_some());
+
+    let vote = event(
+        "poll.vote",
+        r#"{"chat":"c","sender":"s","pollId":"p1","messageId":"m1","fromMe":false,"timestamp":5,"selectedOptionHashes":["ab"],"votes":["Yes"]}"#,
+    );
+    let EventData::PollVote(v) = vote.typed().unwrap() else {
+        panic!()
+    };
+    assert_eq!(v.poll_id, "p1");
+    assert_eq!(v.votes.as_deref(), Some(&["Yes".to_string()][..]));
+
+    let sec = event(
+        "account.security",
+        r#"{"kind":"device_linked","origin":"other_device","at":"t","detail":{"device":2}}"#,
+    );
+    let EventData::AccountSecurity(a) = sec.typed().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        (a.kind.as_str(), a.origin.as_str()),
+        ("device_linked", "other_device")
+    );
+    assert_eq!(a.detail.unwrap()["device"], 2);
+
+    let restricted = event(
+        "account.restricted",
+        r#"{"is_active":true,"enforcement_type":"messaging","ends_at":1800000000,"other":1}"#,
+    );
+    let EventData::AccountRestricted(r) = restricted.typed().unwrap() else {
+        panic!()
+    };
+    assert!(r.is_active);
+    assert_eq!(r.enforcement_type.as_deref(), Some("messaging"));
+    assert_eq!(r.ends_at, Some(1_800_000_000));
+}
+
+#[test]
+fn unknown_event_names_and_other_events_decode_as_raw() {
+    for name in ["group.update", "some.future.event"] {
+        let e = event(name, r#"{"x":1}"#);
+        match e.typed().unwrap() {
+            EventData::Other(raw) => assert_eq!(raw.get(), r#"{"x":1}"#),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn catalog_has_the_64_documented_names_and_no_invalid_ones() {
+    use wi_api::events::WEBHOOK_EVENTS;
+    assert_eq!(WEBHOOK_EVENTS.len(), 64);
+    for name in [
+        "message",
+        "message.sent",
+        "receipt",
+        "qr",
+        "pairing.failed",
+        "poll.vote",
+        "account.restricted",
+        "call.agent_result",
+    ] {
+        assert!(WEBHOOK_EVENTS.contains(&name), "{name}");
+    }
+    for bad in ["messages", "connection", "message.deleted", "call.incoming"] {
+        assert!(!WEBHOOK_EVENTS.contains(&bad), "{bad}");
+    }
 }

@@ -1,154 +1,147 @@
-use crate::{error::WiError, types::*};
-use std::sync::Arc;
+use crate::{
+    error::WiError,
+    groups::Groups,
+    http::{segment, Request, Transport},
+    types::*,
+    webhooks_api::Webhooks,
+};
+use std::{sync::Arc, time::Duration};
+
+/// Extra time on top of `wait` before a long poll is aborted.
+const LONG_POLL_MARGIN: Duration = Duration::from_secs(10);
 
 /// A client scoped to a single WhatsApp session.
 ///
-/// Obtain via [`crate::Wi::session`].
+/// Obtain via [`crate::Wi::session`]. The sends live in [`crate::messages`]
+/// (same `impl`), the group routes in [`Session::groups`] and the webhook
+/// registrations in [`Session::webhooks`].
 #[derive(Clone)]
 pub struct Session {
     pub(crate) id: String,
-    pub(crate) http: Arc<reqwest::Client>,
-    pub(crate) base_url: Arc<String>,
-    pub(crate) api_key: Arc<String>,
+    pub(crate) t: Arc<Transport>,
 }
 
 impl Session {
-    fn url(&self, path: &str) -> String {
-        format!("{}/sessions/{}{}", self.base_url, self.id, path)
+    /// The session ID or name this client was created with.
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
-    async fn post<B: serde::Serialize, R: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<R, WiError> {
-        let res = self
-            .http
-            .post(self.url(path))
-            .header("x-api-key", self.api_key.as_str())
-            .json(body)
-            .send()
-            .await?;
-
-        if !res.status().is_success() {
-            return Err(WiError::from_response(res).await);
-        }
-        Ok(res.json().await?)
+    /// Group routes of this session.
+    pub fn groups(&self) -> Groups {
+        Groups::new(self.id.clone(), self.t.clone())
     }
 
-    async fn post_empty(&self, path: &str) -> Result<(), WiError> {
-        let res = self
-            .http
-            .post(self.url(path))
-            .header("x-api-key", self.api_key.as_str())
-            .header("content-length", "0")
-            .send()
-            .await?;
-
-        if !res.status().is_success() {
-            return Err(WiError::from_response(res).await);
-        }
-        Ok(())
+    /// Webhook registrations of this session.
+    pub fn webhooks(&self) -> Webhooks {
+        Webhooks::new(self.id.clone(), self.t.clone())
     }
 
-    async fn get<R: serde::de::DeserializeOwned>(&self, path: &str) -> Result<R, WiError> {
-        let res = self
-            .http
-            .get(self.url(path))
-            .header("x-api-key", self.api_key.as_str())
-            .send()
-            .await?;
+    /// `/sessions/{id}{path}`, the id percent-encoded as one segment.
+    pub(crate) fn path(&self, path: &str) -> String {
+        format!("/sessions/{}{}", segment(&self.id), path)
+    }
 
-        if !res.status().is_success() {
-            return Err(WiError::from_response(res).await);
-        }
-        Ok(res.json().await?)
+    pub(crate) fn get(&self, path: &str) -> Request {
+        Request::get(self.path(path))
+    }
+
+    pub(crate) fn post(&self, path: &str) -> Request {
+        Request::post(self.path(path))
     }
 
     // ─── Session lifecycle ────────────────────────────────────────────────────
 
+    /// Current session status.
     pub async fn status(&self) -> Result<SessionStatus, WiError> {
-        self.get("/status").await
+        self.status_with(StatusOptions::default()).await
     }
 
-    pub async fn qr(&self) -> Result<QRCode, WiError> {
-        self.get("/qr").await
-    }
-
-    pub async fn connect(&self) -> Result<(), WiError> {
-        self.post_empty("/connect").await
-    }
-
-    pub async fn disconnect(&self) -> Result<(), WiError> {
-        self.post_empty("/disconnect").await
-    }
-
-    pub async fn logout(&self) -> Result<(), WiError> {
-        self.post_empty("/logout").await
-    }
-
-    pub async fn pair_phone(&self, phone: &str) -> Result<PairPhoneResult, WiError> {
-        #[derive(serde::Serialize)]
-        struct Body<'a> {
-            phone: &'a str,
+    /// Status as a long poll: with `wait` (1 to 50 s) it answers as soon as
+    /// `status_version` passes `since` or the status changes, or at the end of
+    /// the wait with `changed: false`. The request timeout is raised to
+    /// `wait + 10 s` when the client timeout is shorter.
+    ///
+    /// ```rust,no_run
+    /// # async fn f(session: wi_api::Session) -> Result<(), wi_api::WiError> {
+    /// use wi_api::types::StatusOptions;
+    /// let first = session.status().await?;
+    /// let next = session
+    ///     .status_with(StatusOptions { wait: Some(30), since: Some(first.status_version) })
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn status_with(&self, options: StatusOptions) -> Result<SessionStatus, WiError> {
+        let mut req = self
+            .get("/status")
+            .query_opt("wait", options.wait)
+            .query_opt("since", options.since);
+        if let Some(wait) = options.wait {
+            let long = Duration::from_secs(u64::from(wait)) + LONG_POLL_MARGIN;
+            req = req.timeout(long.max(self.t.timeout));
         }
-        self.post("/pairphone", &Body { phone }).await
+        self.t.json(req).await
     }
 
-    // ─── Send ─────────────────────────────────────────────────────────────────
-
-    pub async fn send_text(&self, p: SendTextParams) -> Result<MessageResponse, WiError> {
-        self.post("/messages/send-text", &p).await
+    /// Current QR code (`qr` string and `qr_image` PNG data URI) and the connection state behind it.
+    pub async fn qr(&self) -> Result<QRCode, WiError> {
+        self.t.json(self.get("/qr")).await
     }
 
-    pub async fn send_image(&self, p: SendImageParams) -> Result<MessageResponse, WiError> {
-        self.post("/messages/send-image", &p).await
+    /// Start the connection flow. Waits for the first QR when the number is not paired yet.
+    pub async fn connect(&self) -> Result<ConnectResult, WiError> {
+        self.t.json(self.post("/connect")).await
     }
 
-    pub async fn send_audio(&self, p: SendAudioParams) -> Result<MessageResponse, WiError> {
-        self.post("/messages/send-audio", &p).await
+    /// Disconnect from WhatsApp (keeps the session keys).
+    pub async fn disconnect(&self) -> Result<SuccessResult, WiError> {
+        self.t.json(self.post("/disconnect")).await
     }
 
-    pub async fn send_video(&self, p: SendVideoParams) -> Result<MessageResponse, WiError> {
-        self.post("/messages/send-video", &p).await
+    /// Logout and delete the session keys.
+    pub async fn logout(&self) -> Result<SuccessResult, WiError> {
+        self.t.json(self.post("/logout")).await
     }
 
-    pub async fn send_document(&self, p: SendDocumentParams) -> Result<MessageResponse, WiError> {
-        self.post("/messages/send-document", &p).await
+    /// Durable pause: survives restarts and turns off automatic reconnection.
+    pub async fn pause(&self) -> Result<PauseResult, WiError> {
+        self.t.json(self.post("/pause")).await
     }
 
-    pub async fn send_location(&self, p: SendLocationParams) -> Result<MessageResponse, WiError> {
-        self.post("/messages/send-location", &p).await
+    /// Clear the pause and reconnect. `qr` only comes when the number needs pairing.
+    pub async fn resume(&self) -> Result<ResumeResult, WiError> {
+        self.t.json(self.post("/resume")).await
     }
 
-    pub async fn send_contact(&self, p: SendContactParams) -> Result<MessageResponse, WiError> {
-        self.post("/messages/send-contact", &p).await
-    }
-
-    pub async fn send_sticker(&self, p: SendStickerParams) -> Result<MessageResponse, WiError> {
-        self.post("/messages/send-sticker", &p).await
-    }
-
-    pub async fn send_poll(&self, p: SendPollParams) -> Result<MessageResponse, WiError> {
-        self.post("/messages/send-poll", &p).await
-    }
-
-    pub async fn react(&self, p: SendReactionParams) -> Result<(), WiError> {
-        self.post::<_, serde_json::Value>("/chat/react", &p).await?;
-        Ok(())
+    /// Pair with a phone number instead of scanning the QR: returns the
+    /// 8-character code to type on the phone.
+    pub async fn pair_phone(&self, phone: &str) -> Result<PairPhoneResult, WiError> {
+        let req = self
+            .post("/pairphone")
+            .json(&serde_json::json!({ "phone": phone }))?;
+        self.t.json(req).await
     }
 
     // ─── Chat ─────────────────────────────────────────────────────────────────
 
     pub async fn mark_read(&self, p: MarkReadParams) -> Result<(), WiError> {
-        self.post::<_, serde_json::Value>("/chat/markread", &p)
-            .await?;
+        self.t.send(self.post("/chat/markread").json(&p)?).await?;
         Ok(())
     }
 
     pub async fn presence(&self, p: PresenceParams) -> Result<(), WiError> {
-        self.post::<_, serde_json::Value>("/chat/presence", &p)
-            .await?;
+        self.t.send(self.post("/chat/presence").json(&p)?).await?;
         Ok(())
+    }
+
+    // ─── Contacts ─────────────────────────────────────────────────────────────
+
+    /// Whether a number has a WhatsApp account, and under which JID.
+    /// Brazilian numbers are checked with and without the 9th digit, like sends.
+    pub async fn check_number(&self, phone: &str) -> Result<CheckNumberResult, WiError> {
+        let req = Request::post("/user/check")
+            .instance(&self.id)
+            .json(&serde_json::json!({ "phone": phone }))?;
+        self.t.json(req).await
     }
 }
