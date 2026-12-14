@@ -21,10 +21,20 @@
 //! }
 //! ```
 
+#[macro_use]
+mod macros;
+
 pub mod error;
+pub mod events;
+pub mod groups;
+mod http;
+pub mod media;
+mod messages;
 pub mod session;
+mod time;
 pub mod types;
 pub mod webhook;
+pub mod webhooks_api;
 
 pub use error::WiError;
 pub use session::Session;
@@ -37,9 +47,7 @@ const DEFAULT_BASE_URL: &str = "https://endpoint.wi.api.br";
 /// The wi-api client. Create with [`Wi::new`] or [`Wi::builder`].
 #[derive(Clone)]
 pub struct Wi {
-    http: Arc<reqwest::Client>,
-    base_url: Arc<String>,
-    api_key: Arc<String>,
+    t: Arc<http::Transport>,
 }
 
 impl Wi {
@@ -57,14 +65,17 @@ impl Wi {
         }
     }
 
-    /// Return a [`Session`] scoped to the given session ID.
+    /// Return a [`Session`] scoped to the given session ID or name.
     pub fn session(&self, id: impl Into<String>) -> Session {
         Session {
             id: id.into(),
-            http: self.http.clone(),
-            base_url: self.base_url.clone(),
-            api_key: self.api_key.clone(),
+            t: self.t.clone(),
         }
+    }
+
+    /// Media uploads: send files by `media_id` instead of a public URL.
+    pub fn media(&self) -> media::MediaClient {
+        media::MediaClient::new(self.t.clone())
     }
 }
 
@@ -82,7 +93,8 @@ impl WiBuilder {
         self
     }
 
-    /// Set the per-request timeout. Default: 30s.
+    /// Set the per-request timeout. Default: 30s. A long-poll `status` raises
+    /// it to cover its `wait`, and a media upload to at least 5 minutes.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = d;
         self
@@ -90,14 +102,16 @@ impl WiBuilder {
 
     pub fn build(self) -> Wi {
         let http = reqwest::Client::builder()
-            .timeout(self.timeout)
             .build()
             .expect("failed to build HTTP client");
 
         Wi {
-            http: Arc::new(http),
-            base_url: Arc::new(self.base_url),
-            api_key: Arc::new(self.api_key),
+            t: Arc::new(http::Transport {
+                http,
+                base_url: self.base_url,
+                api_key: self.api_key,
+                timeout: self.timeout,
+            }),
         }
     }
 }
