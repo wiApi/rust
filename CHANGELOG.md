@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-13
 
 `rust-version` is now `1.88`, the oldest toolchain that builds the dependency tree (measured with `cargo +1.88 check --locked`; 1.87 fails on `icu_collections` 2.3, pulled by `reqwest` through `url`). The `1.75` that 0.2.0 declared was already wrong: 0.2.0 did not build on 1.75 either. CI now checks 1.88.
 
